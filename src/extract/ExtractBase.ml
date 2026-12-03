@@ -1142,6 +1142,7 @@ let builtin_adts () : (builtin_ty * string) list =
   | Lean ->
       [
         (TResult, "Result");
+        (TStResult, "StResult");
         (TLoopResult, "ControlFlow");
         (TFuel, "Nat");
         (TArray, "Array");
@@ -1197,6 +1198,8 @@ let builtin_variants () : (builtin_ty * VariantId.id * string) list =
       [
         (TResult, result_ok_id, "ok");
         (TResult, result_fail_id, "fail");
+        (TStResult, result_ok_id, "StResult.ok");
+        (TStResult, result_fail_id, "StResult.fail");
         (TError, error_failure_id, "panic");
         (TLoopResult, loop_result_continue_id, "cont");
         (TLoopResult, loop_result_break_id, "done");
@@ -2020,6 +2023,7 @@ let ctx_compute_var_basename (span : Meta.span) (ctx : extraction_ctx)
               (* The "pair" case is frequent enough to have its special treatment *)
               if List.length generics.types = 2 then "p" else "t"
           | TBuiltin TResult -> "r"
+          | TBuiltin TStResult -> "r"
           | TBuiltin TError -> ConstStrings.error_basename
           | TBuiltin TFuel -> ConstStrings.fuel_basename
           | TBuiltin TSum -> "s"
@@ -2115,6 +2119,26 @@ let trait_self_clause_basename = "self_clause"
 let name_append_index (basename : string) (i : int) : string =
   basename ^ string_of_int i
 
+(** The first components of the qualified names in a set (witness fork): a
+    variable named like one of them would shadow the module in Lean, where
+    [vote_state.handler.f] then reads as a field of the variable [vote_state]. *)
+let name_prefixes_cache : (StringSet.t * StringSet.t) option ref = ref None
+
+let name_prefixes (names : StringSet.t) : StringSet.t =
+  match !name_prefixes_cache with
+  | Some (n, p) when n == names -> p
+  | _ ->
+      let p =
+        StringSet.fold
+          (fun s acc ->
+            match String.index_opt s '.' with
+            | Some i -> StringSet.add (String.sub s 0 i) acc
+            | None -> acc)
+          names StringSet.empty
+      in
+      name_prefixes_cache := Some (names, p);
+      p
+
 let basename_to_unique (ctx : extraction_ctx) (name : string) =
   let collision s =
     (* Note that we ignore the "unsafe" names which contain in particular
@@ -2122,6 +2146,8 @@ let basename_to_unique (ctx : extraction_ctx) (name : string) =
        the backend allows such collisions *)
     StringSet.mem s ctx.names_maps.names_map.names_set
     || StringSet.mem s ctx.names_maps.strict_names_map.names_set
+    || (Config.backend () = Lean
+       && StringSet.mem s (name_prefixes ctx.names_maps.names_map.names_set))
   in
   basename_to_unique_aux collision name_append_index name
 

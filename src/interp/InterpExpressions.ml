@@ -48,13 +48,18 @@ let expand_if_borrows_at_place (span : Meta.span) (access : access_kind)
 (** Read a place.
 
     We check that the value *doesn't contain bottoms or reserved borrows*. *)
-let read_place_check (span : Meta.span) (access : access_kind) (p : place)
-    (ctx : eval_ctx) : loan_id option * tvalue * path =
+let read_place_check ?(discriminant_only = false) (span : Meta.span)
+    (access : access_kind) (p : place) (ctx : eval_ctx) :
+    loan_id option * tvalue * path =
   let lid, v, path = eval_place span access p ctx in
-  (* Check that there are no bottoms in the value *)
+  (* Check that there are no bottoms in the value. When we only read the
+     discriminant of an enumeration, its fields may have been moved out, as in
+     the code rustc generates to drop what is left of a partially moved value:
+     only the value itself must be there. *)
   [%cassert] span
-    (not (bottom_in_value ctx.ended_regions v))
-    "There should be no bottoms in the value";
+    (if discriminant_only then v.value <> VBottom
+     else not (bottom_in_value ctx.ended_regions v))
+    ("There should be no bottoms in the value of " ^ place_to_string ctx p);
   (* Check that there are no reserved borrows in the value *)
   [%cassert] span
     (not (reserved_in_value v))
@@ -62,8 +67,9 @@ let read_place_check (span : Meta.span) (access : access_kind) (p : place)
   (* Return *)
   (lid, v, path)
 
-let access_rplace_reorganize_and_read (config : config) (span : Meta.span)
-    (greedy_expand : bool) (access : access_kind) (p : place) (ctx : eval_ctx) :
+let access_rplace_reorganize_and_read ?(discriminant_only = false)
+    (config : config) (span : Meta.span) (greedy_expand : bool)
+    (access : access_kind) (p : place) (ctx : eval_ctx) :
     loan_id option
     * tvalue
     * path
@@ -81,7 +87,7 @@ let access_rplace_reorganize_and_read (config : config) (span : Meta.span)
        else (ctx, fun e -> e))
   in
   (* Read the place - note that this checks that the value doesn't contain bottoms *)
-  let lid, value, path = read_place_check span access p ctx in
+  let lid, value, path = read_place_check ~discriminant_only span access p ctx in
   (* Compose *)
   (lid, value, path, ctx, cc)
 
@@ -146,8 +152,8 @@ let literal_to_tvalue (span : Meta.span) (ty : scalar_type) (cv : literal)
       // y -> s2
       // abs { proj_borrows s0, proj_loans s1, proj_loans s2 }
     ]} *)
-let rec copy_value (span : Meta.span) (allow_adt_copy : bool) (config : config)
-    (ctx : eval_ctx) (v : tvalue) :
+let rec copy_value ?(any_type = false) (span : Meta.span) (allow_adt_copy : bool)
+    (config : config) (ctx : eval_ctx) (v : tvalue) :
     tvalue * tvalue * eval_ctx * (SymbolicAst.expr -> SymbolicAst.expr) =
   [%ltrace
     tvalue_to_string ~span:(Some span) ctx v
@@ -163,19 +169,20 @@ let rec copy_value (span : Meta.span) (allow_adt_copy : bool) (config : config)
       (* Sanity check *)
       (match v.ty with
       | TAdt { builtin = Some TBox; _ } ->
-          [%craise] span "Can't copy an builtin value other than Option"
+          if not any_type then
+            [%craise] span "Can't copy an builtin value other than Option"
       | TAdt { builtin = None; _ } as ty ->
-          [%sanity_check] span (allow_adt_copy || ty_is_copyable ty)
+          [%sanity_check] span (any_type || allow_adt_copy || ty_is_copyable ty)
       | TAdt { builtin = Some TTuple; _ } -> () (* Ok *)
       | TArray (ty, _, _) | TSlice (ty, _) ->
-          [%cassert] span (ty_is_copyable ty)
+          [%cassert] span (any_type || ty_is_copyable ty)
             "The type is not primitively copyable"
       | _ -> [%craise] span "Unreachable");
       let (ctx, cc), fields =
         List.fold_left_map
           (fun (ctx, cc) v ->
             let v, copied, ctx, cc1 =
-              copy_value span allow_adt_copy config ctx v
+              copy_value ~any_type span allow_adt_copy config ctx v
             in
             ((ctx, cc_comp cc cc1), (v, copied)))
           (ctx, fun e -> e)
@@ -207,7 +214,7 @@ let rec copy_value (span : Meta.span) (allow_adt_copy : bool) (config : config)
       | VSharedLoan (sids, sv) ->
           (* We don't copy the shared loan: only the shared value inside *)
           let updt_value, copied_value, ctx, cf =
-            copy_value span allow_adt_copy config ctx sv
+            copy_value ~any_type span allow_adt_copy config ctx sv
           in
           ( { v with value = VLoan (VSharedLoan (sids, updt_value)) },
             copied_value,
@@ -219,7 +226,7 @@ let rec copy_value (span : Meta.span) (allow_adt_copy : bool) (config : config)
          thus requires calling the proper function. Here, we copy values
          for very simple types such as integers, shared borrows, etc. *)
       [%cassert] span
-        (ty_is_copyable (Substitute.erase_regions sp.sv_ty))
+        (any_type || ty_is_copyable (Substitute.erase_regions sp.sv_ty))
         "Not primitively copyable";
       (* Check if the symbolic value contains borrows: if it does, we need to
          introduce au auxiliary region abstraction (see document of the function) *)
@@ -572,10 +579,17 @@ let eval_operand_no_reorganize (config : config) (span : Meta.span)
         (Option.is_none
            (find_first_expandable_sv_with_borrows (Some span)
               ctx.type_ctx.type_decls ctx.type_ctx.type_infos v));
-      (* Copy the value *)
+      (* Copy the value. A [Read] may copy a value of any type: it is how a
+         shared reference translated as a value is read (see
+         [PrePasses.shared_refs_to_values]); mutable borrows are still refused. *)
+      let any_type =
+        match op with
+        | Read _ -> !Config.shared_refs_as_values
+        | _ -> false
+      in
       let allow_adt_copy = false in
       let updated_value, copied_value, ctx, cc =
-        copy_value span allow_adt_copy config ctx v
+        copy_value ~any_type span allow_adt_copy config ctx v
       in
       (* Update the original value *)
       let ctx = write_path span path updated_value ctx in

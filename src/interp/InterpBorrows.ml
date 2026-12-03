@@ -2041,11 +2041,10 @@ let destructure_abs (span : Meta.span) (abs_kind : abs_kind) ~(can_end : bool)
             (* Nothing specific to do: keep the value as it is *)
             push av
         | AIgnoredMutBorrow (opt_bid, child_av) ->
-            (* We don't support nested borrows for now *)
-            [%cassert] span
-              (not
-                 (ty_has_borrows (Some span) ctx.type_ctx.type_infos child_av.ty))
-              "Found a case of unsupported nested borrows";
+            (* We don't support nested borrows for now (recoverable: see the
+               case [AProjSharedBorrow] below) *)
+            if ty_has_borrows (Some span) ctx.type_ctx.type_infos child_av.ty then
+              raise Errors.RFailure;
             [%sanity_check] span (opt_bid = None);
             (* Just explore the child *)
             list_avalues (allow_borrows - 1) push_fail child_av
@@ -2056,11 +2055,11 @@ let destructure_abs (span : Meta.span) (abs_kind : abs_kind) ~(can_end : bool)
             list_avalues allow_borrows push_avalue child_av;
             list_avalues allow_borrows push_avalue given_back
         | AProjSharedBorrow asb ->
-            (* We don't support nested borrows *)
-            [%cassert] span (asb = [])
-              "Found a case of unsupported nested borrows";
-            (* Nothing specific to do *)
-            ()
+            (* We don't support nested borrows. The error is recoverable: when
+               destructuring abstractions to join contexts, the interpreter then
+               gives up the join and duplicates the code after the branching,
+               which is always correct. *)
+            if asb <> [] then raise Errors.RFailure
         | AEndedMutBorrow _ | AEndedSharedBorrow ->
             (* If we get there it means the abstraction ended: it should not
                be in the context anymore (if we end *one* borrow in an abstraction,

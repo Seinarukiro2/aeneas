@@ -140,7 +140,8 @@ let write_path (span : Meta.span) (path : path) (nv : tvalue) (ctx : eval_ctx) :
     | [] ->
         [%cassert] span
           (erase_regions nv.ty = erase_regions v.ty)
-          "New value doesn't have the same type as its destination";
+          ("New value doesn't have the same type as its destination: "
+          ^ ty_to_string ctx nv.ty ^ " for " ^ ty_to_string ctx v.ty);
         nv
     | pe :: projection -> update_path_elem span pe v (write projection)
   in

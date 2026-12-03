@@ -66,11 +66,38 @@ let analyze_module (m : crate) (funs_map : fun_decl FunDeclId.Map.t) :
   let register_fun_decl_info (id : FunDeclId.id) (info : fun_info) : unit =
     register_info (FunOrMethodId.Fun id) info
   in
+  (* The traits the user marked as stateful (see
+     [Config.stateful_trait_patterns]) *)
+  let is_stateful_trait (id : TraitDeclId.id) : bool =
+    !Config.stateful_trait_patterns <> []
+    &&
+    match TraitDeclId.Map.find_opt id m.trait_decls with
+    | None -> false
+    | Some d ->
+        let ctx = Charon.NameMatcher.ctx_from_crate m in
+        List.exists
+          (fun p ->
+            Charon.NameMatcher.match_name ctx ExtractName.default_match_config
+              (Charon.NameMatcher.parse_pattern p) d.item_meta.name)
+          !Config.stateful_trait_patterns
+  in
+  (* A method of an implementation, or a default method, of a stateful trait *)
+  let is_stateful_trait_method (f : fun_decl) : bool =
+    match f.src with
+    | TraitImplFun (_, trait_ref, _, _) | TraitDefaultFun (trait_ref, _) ->
+        is_stateful_trait trait_ref.id
+    | _ -> false
+  in
   let register_trait_method_info (trait_decl_id : TraitDeclId.id)
       (method_id : Types.TraitMethodId.id) : unit =
     register_info
       (FunOrMethodId.Method (trait_decl_id, method_id))
-      { can_fail = true; stateful = false; can_diverge = false; is_rec = false }
+      {
+        can_fail = true;
+        stateful = is_stateful_trait trait_decl_id;
+        can_diverge = false;
+        is_rec = false;
+      }
   in
 
   TraitDeclId.Map.iter
@@ -108,6 +135,20 @@ let analyze_module (m : crate) (funs_map : fun_decl FunDeclId.Map.t) :
       let open ExtractBuiltin in
       NameMatcherMap.find_opt name_matcher_ctx f.item_meta.name
         (builtin_fun_effects_map ())
+    in
+
+    (* The opaque functions the user marked as stateful (see
+       [Config.stateful_patterns]). *)
+    let is_stateful_opaque (f : fun_decl) : bool =
+      let open ExtractBuiltin in
+      let map =
+        NameMatcherMap.of_list
+          (List.map
+             (fun p -> (Charon.NameMatcher.parse_pattern p, ()))
+             !Config.stateful_patterns)
+      in
+      Option.is_some
+        (NameMatcherMap.find_opt name_matcher_ctx f.item_meta.name map)
     in
 
     (* JP: Why not use a reduce visitor here with a tuple of the values to be
@@ -183,13 +224,36 @@ let analyze_module (m : crate) (funs_map : fun_decl FunDeclId.Map.t) :
                    the closure *)
                 ()
             | FnOpRegular func -> (
+                (* A function given an implementation whose methods are
+                   stateful, for instance a closure whose body is stateful
+                   given to [Result::and_then], may call them *)
+                List.iter
+                  (fun (tr : Types.poly_trait_ref) ->
+                    match tr.binder_value.kind with
+                    | TraitImpl impl_ref -> (
+                        match TraitImplId.Map.find_opt impl_ref.id m.trait_impls with
+                        | Some impl ->
+                            Types.TraitMethodId.Map.iter
+                              (fun _ (meth : Types.fun_decl_ref Types.binder) ->
+                                match
+                                  lookup_fun_decl_info !infos meth.binder_value.id
+                                with
+                                | Some info -> self#maybe_stateful info.stateful
+                                | None -> ())
+                              impl.methods
+                        | None -> ())
+                    | _ -> ())
+                  func.generics.trait_refs;
                 match func.kind with
                 | Fun id -> self#visit_fid env id
-                | TraitMethod _ ->
-                    (* We consider trait functions can fail, but can not diverge and are not stateful.
+                | TraitMethod (trait_ref, _) ->
+                    (* We consider trait functions can fail, but can not diverge
+                       and are not stateful, unless the trait is stateful.
                        TODO: this may cause issues if we use use a fuel parameter.
                     *)
-                    can_fail := true));
+                    can_fail := true;
+                    self#maybe_stateful
+                      (is_stateful_trait trait_ref.trait_decl_ref.id)));
             super#visit_Call env call dest on_unwind
 
           method! visit_Panic env =
@@ -224,9 +288,12 @@ let analyze_module (m : crate) (funs_map : fun_decl FunDeclId.Map.t) :
             | None -> true
             | Some { can_fail } -> can_fail
           in
-          obj#may_fail info_can_fail
+          obj#may_fail info_can_fail;
+          obj#maybe_stateful (is_stateful_opaque f)
     in
     List.iter visit_fun d;
+    (* The methods of a stateful trait all have the trait's signature *)
+    if List.exists is_stateful_trait_method d then stateful := true;
     (* We need to know if the declaration group contains a global - note that
      * groups containing globals contain exactly one declaration *)
     let is_global_decl_body = List.exists fun_decl_is_global_initializer d in

@@ -990,12 +990,12 @@ and eval_switch_raw (config : config) (span : Meta.span) (data : switch_data)
       (* Compose *)
       (ctx_resl, cc_comp cf_eval_op cf_switch)
   | SwitchDiscriminant p ->
-      (* Access the place *)
+      (* Access the place: we only read its discriminant *)
       let access = Read in
       let expand_prim_copy = false in
       let _, p_v, _, ctx, cf_read_p =
-        access_rplace_reorganize_and_read config span expand_prim_copy access p
-          ctx
+        access_rplace_reorganize_and_read ~discriminant_only:true config span
+          expand_prim_copy access p ctx
       in
       let ctx0 = ctx in
       (* Match on the value *)

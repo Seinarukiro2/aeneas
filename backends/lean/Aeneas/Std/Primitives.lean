@@ -456,6 +456,18 @@ def loop {α : Type u} {β : Type v} (body : α → Result (ControlFlow α β)) 
   | ControlFlow.done x => ok x
 partial_fixpoint
 
+/-- A loop whose body also reads and updates a state: the functions Aeneas
+    translates in a state-error monad `StateT σ Result` (option `-stateful`).
+    The state is carried along with the loop variables. -/
+def stloop {σ α β : Type u}
+    (body : α → StateT σ Result (ControlFlow α β)) (x : α) : StateT σ Result β :=
+  fun s =>
+    loop (fun (xs : α × σ) =>
+      bind (body xs.1 xs.2) fun (r, s') =>
+      match r with
+      | ControlFlow.cont x => ok (ControlFlow.cont (x, s'))
+      | ControlFlow.done y => ok (ControlFlow.done (y, s'))) (x, s)
+
 end
 
 /-!

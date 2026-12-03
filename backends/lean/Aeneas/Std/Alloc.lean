@@ -5,3 +5,4 @@ public import Aeneas.Std.Alloc.Slice
 public import Aeneas.Std.Alloc.String
 public import Aeneas.Std.Alloc.Vec
 public import Aeneas.Std.Alloc.Vec.IntoIter
+public import Aeneas.Std.Alloc.VecDeque

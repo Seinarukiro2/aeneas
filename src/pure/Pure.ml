@@ -80,6 +80,9 @@ type fvar_id = FVarId.id [@@deriving show, ord]
       parameter to do partial verification) *)
 type builtin_ty =
   | TResult
+  | TStResult
+      (** The state-error monad of the functions marked stateful (see
+          [Config.stateful_patterns]). Its variants are those of [TResult]. *)
   | TSum  (** sum type with two variants: left and right *)
   | TLoopResult  (** A continue or a break. TODO: rename to TControlFlow *)
   | TError
@@ -1595,6 +1598,9 @@ and emeta =
 (** Information about the "effect" of a function *)
 type fun_effect_info = {
   can_fail : bool;  (** [true] if the return type is a [result] *)
+  stateful : bool;
+      (** [true] if the function reads or updates the state, and is translated
+          in [TStResult] *)
   can_diverge : bool;
       (** [true] if the function can diverge (i.e., not terminate). It happens
           if the function is recursive or contains a loop but also if it

@@ -129,8 +129,19 @@ let initialize_type_decl_info (span : Meta.span option) (crate : crate)
 
   (* We initialize the mutable regions differently depending on whether the
      type is opaque or not *)
+  let is_state_handle () : bool =
+    let open ExtractBuiltin in
+    let map =
+      NameMatcherMap.of_list
+        (List.map
+           (fun p -> (Charon.NameMatcher.parse_pattern p, ()))
+           !Config.stateful_type_patterns)
+    in
+    Option.is_some (NameMatcherMap.find_opt name_matcher_ctx def.item_meta.name map)
+  in
   let mut_regions =
     match def.kind with
+    | Opaque when is_state_handle () -> RegionId.Set.empty
     | Opaque -> (
         (* Try to lookup the builtin information, if there is *)
         match get_builtin_info () with

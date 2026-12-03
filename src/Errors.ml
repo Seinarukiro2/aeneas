@@ -124,6 +124,12 @@ let craise_opt_span (file : string) (line : int) (span : Meta.span option)
     raise (Failure msg))
   else
     let () = push_error file line span msg in
+    (* Debugging aid: print where the error was raised, even when it is caught
+       and the translation goes on. *)
+    if Sys.getenv_opt "AENEAS_BACKTRACE" <> None then
+      prerr_endline
+        ("Raised at " ^ file ^ ":" ^ string_of_int line ^ ":\n"
+        ^ Printexc.raw_backtrace_to_string (Printexc.get_callstack 40));
     raise (CFailure { span; file; line; msg })
 
 let craise (file : string) (line : int) (span : Meta.span) (msg : string) =

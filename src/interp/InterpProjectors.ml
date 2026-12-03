@@ -81,6 +81,13 @@ let rec apply_proj_borrows_on_shared_borrow (span : Meta.span) (ctx : eval_ctx)
           else asb
         in
         asb
+    | VLoan (VSharedLoan (_, sv)), _ ->
+        (* The shared value is itself shared-borrowed elsewhere, for instance
+           a field of a structure behind a shared reference which was borrowed
+           again ([&ctx.field]): the borrows it contains are the same, so we
+           project over the shared value. *)
+        [%ldebug "shared loan"];
+        apply_proj_borrows_on_shared_borrow span ctx regions sv ty
     | VLoan _, _ -> [%craise] span "Unreachable"
     | VSymbolic s, _ ->
         [%ldebug "symbolic"];
@@ -104,7 +111,11 @@ let rec apply_proj_borrows (span : Meta.span) (check_symbolic_no_ended : bool)
   (* Sanity check - TODO: move this elsewhere (here we perform the check at every
    * recursive call which is a bit overkill...) *)
   let ety = Substitute.erase_regions ty in
-  [%sanity_check] span (ty_is_rty ty && ety = v.ty);
+  [%cassert] span (ty_is_rty ty && ety = v.ty)
+    ("Internal error: the type of the value ("
+    ^ ty_to_string ctx v.ty
+    ^ ") differs from the projected type ("
+    ^ ty_to_string ctx ety ^ ")");
   (* Project - if there are no regions from the abstraction in the type, return [_] *)
   if not (ty_has_regions_in_set ctx.type_ctx.type_infos regions ty) then
     { value = AIgnored (Some v); ty }

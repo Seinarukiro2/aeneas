@@ -586,6 +586,15 @@ module MakeMatcher (M : PrimMatcher) : Matcher = struct
         M.match_avalues match_rec ctx0 ctx1 v0 v1
 end
 
+let erased_regions_to_static (ty : ty) : ty =
+  let visitor =
+    object
+      inherit [_] map_ty
+      method! visit_RErased _ = RStatic
+    end
+  in
+  visitor#visit_ty () ty
+
 module MakeJoinMatcher (S : MatchJoinState) : PrimMatcher = struct
   (** Small utility *)
   let span = S.span
@@ -1246,7 +1255,10 @@ module MakeJoinMatcher (S : MatchJoinState) : PrimMatcher = struct
       let nbid = ctx0.fresh_borrow_id () in
 
       let kind = RMut in
-      let bv_ty = ty in
+      (* Witness fork: the loaned value may have erased regions in its type when
+         it holds no borrow (checked above): they become ['static] in the ignored
+         value of the abstraction, which must have a region type. *)
+      let bv_ty = if ty_is_rty ty then ty else erased_regions_to_static ty in
       let borrow_ty = mk_ref_ty (RVar (Free rid)) bv_ty kind in
 
       let borrow_av =
@@ -1613,7 +1625,10 @@ module MakeJoinMatcher (S : MatchJoinState) : PrimMatcher = struct
     let nbid = ctx0.fresh_borrow_id () in
 
     let kind = RMut in
-    let bv_ty = ty in
+    (* Witness fork: the loaned value may have erased regions in its type when
+       it holds no borrow (checked above): they become ['static] in the ignored
+       value of the abstraction, which must have a region type. *)
+    let bv_ty = if ty_is_rty ty then ty else erased_regions_to_static ty in
     let borrow_ty = mk_ref_ty (RVar (Free rid)) bv_ty kind in
 
     let borrow_av =

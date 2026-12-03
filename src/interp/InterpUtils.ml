@@ -1033,8 +1033,12 @@ let instantiate_fun_sig (span : Meta.span option) (ctx : eval_ctx)
 
   (* Substitute the inputs and outputs *)
   let open Substitute in
-  let inputs = List.map (st_substitute_visitor#visit_ty subst) inputs in
-  let output = st_substitute_visitor#visit_ty subst output in
+  let inputs =
+    List.map
+      (fun ty -> erase_shared_refs (st_substitute_visitor#visit_ty subst ty))
+      inputs
+  in
+  let output = erase_shared_refs (st_substitute_visitor#visit_ty subst output) in
 
   (* Compute the regions hierarchy *)
   let trait_type_constraints, regions_hierarchy =

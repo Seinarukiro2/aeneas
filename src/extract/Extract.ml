@@ -639,7 +639,15 @@ let extract_binop (span : Meta.span) (ctx : extraction_ctx)
       F.pp_print_space fmt ();
       F.pp_print_string fmt binop_str;
       F.pp_print_space fmt ();
-      extract_expr ~inside:true arg1
+      extract_expr ~inside:true arg1;
+      (* Witness fork: a comparison is a proposition in Lean, which becomes a
+         boolean where one is expected. As an argument ([ok (a > b)]), the
+         expected type may not be known yet: we give it. *)
+      (match (backend (), binop) with
+      | Lean, (Eq _ | Lt _ | Le _ | Ge _ | Gt _) when inside ->
+          F.pp_print_space fmt ();
+          F.pp_print_string fmt ": Bool"
+      | _ -> ())
   | ( Lean,
       ( Add (OWrap, _)
       | Sub (OWrap, _)
@@ -805,8 +813,18 @@ and extract_App (span : Meta.span) (ctx : extraction_ctx) (fmt : F.formatter)
           F.pp_open_vbox fmt 2;
           (* Open parentheses *)
           if inside then F.pp_print_string fmt "(";
-          (* The loop operator *)
-          F.pp_print_string fmt "loop";
+          (* The loop operator: [stloop] if the body is in the state-error
+             monad (see [Config.stateful_patterns]) *)
+          let stateful_body =
+            match args with
+            | body :: _ -> (
+                let _, out = destruct_arrows body.ty in
+                match out with
+                | TAdt (TBuiltin TStResult, _) -> true
+                | _ -> false)
+            | [] -> false
+          in
+          F.pp_print_string fmt (if stateful_body then "stloop" else "loop");
           (* The arguments *)
           List.iter
             (fun ve ->
@@ -1113,13 +1131,28 @@ and extract_adt_cons (span : Meta.span) (ctx : extraction_ctx)
      with no arguments (the properly extracted expr would be a function) *)
   [%sanity_check] span
     (not (adt_cons.adt_id = TTuple && generics.types != [] && args = []));
+  (* Witness fork: in Lean, a constructor without arguments of a type with type
+     parameters ([none], [[]]) may leave them undetermined, when it is the
+     argument of a function polymorphic in them ([Option.is_some none]): we
+     give its type. *)
+  let ascribe =
+    backend () = Lean && args = [] && generics.types <> []
+    && match adt_cons.adt_id with TTuple -> false | _ -> true
+  in
+  if ascribe then F.pp_print_string fmt "(";
   let _ =
     extract_adt_g_value span
       (fun ctx inside e ->
         extract_texpr span ctx fmt ~inside ~inside_do e;
         ctx)
-      fmt ctx is_single_pat ~inside adt_cons.variant_id args e_ty
+      fmt ctx is_single_pat ~inside:(inside && not ascribe) adt_cons.variant_id args e_ty
   in
+  if ascribe then (
+    F.pp_print_space fmt ();
+    F.pp_print_string fmt ":";
+    F.pp_print_space fmt ();
+    extract_ty span ctx fmt TypeDeclId.TreeSet.empty ~inside:false e_ty;
+    F.pp_print_string fmt ")");
   ()
 
 (** Subcase of the app case: ADT field projector. *)
@@ -2864,6 +2897,10 @@ let extract_trait_decl_method_names (ctx : extraction_ctx)
           (fun meth ->
             match StringMap.find_opt meth.item_name funs_map with
             | None ->
+                (* With [filter_trait_impl_methods], the implementations leave
+                   out the missing methods, which the code calls through their
+                   default definitions: nothing to report. *)
+                if not !Config.filter_trait_impl_methods then
                 [%warn] trait_decl.item_meta.span
                   ("When retrieving the builtin information for trait decl '"
                  ^ trait_decl.name

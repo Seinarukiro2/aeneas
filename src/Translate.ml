@@ -1081,10 +1081,19 @@ let trait_impl_is_builtin (ctx : gen_ctx) (id : Pure.trait_impl_id) : bool =
 let export_trait_decl (fmt : Format.formatter) (_config : gen_config)
     (ctx : gen_ctx) (trait_decl_id : Pure.trait_decl_id) (extract_decl : bool)
     (extract_extra_info : bool) : unit =
-  let trait_decl =
-    [%silent_unwrap_opt_span] None
-      (TraitDeclId.Map.find_opt trait_decl_id ctx.trans_trait_decls)
-  in
+  match TraitDeclId.Map.find_opt trait_decl_id ctx.trans_trait_decls with
+  | None ->
+      (* The declaration failed to translate: report it and skip it *)
+      let span, name =
+        match TraitDeclId.Map.find_opt trait_decl_id ctx.crate.trait_decls with
+        | Some d ->
+            (Some d.item_meta.span, name_to_string ctx.trans_ctx d.item_meta.name)
+        | None -> (None, TraitDeclId.to_string trait_decl_id)
+      in
+      [%save_error_opt_span] span
+        ("Could not extract the trait declaration '" ^ name
+       ^ "' because it was not translated")
+  | Some trait_decl ->
   (* Check if the trait declaration is builtin, in which case we ignore it *)
   if not (trait_decl_is_builtin ctx trait_decl_id) then (
     let ctx = { ctx with trait_decl_id = Some trait_decl.def_id } in
@@ -1104,7 +1113,49 @@ let export_trait_impl (fmt : Format.formatter) (_config : gen_config)
     [%silent_unwrap_opt_span] None
       (TraitImplId.Map.find_opt trait_impl_id ctx.trans_trait_impls)
   in
-  if not (trait_impl_is_builtin ctx trait_impl_id) then (
+  (* The trait declaration may have failed to translate, in which case the
+     implementation cannot be extracted either: report it and skip it, rather
+     than abort the extraction of the whole crate. *)
+  if
+    not
+      (Pure.TraitDeclId.Map.mem trait_impl.impl_trait.trait_decl_id
+         ctx.trans_trait_decls)
+  then
+    [%save_error_opt_span] (Some trait_impl.item_meta.span)
+      ("Could not extract the trait implementation '"
+      ^ name_to_string ctx.trans_ctx trait_impl.item_meta.name
+      ^ "' because its trait declaration was not translated")
+  else if
+    (* An implementation of a trait which is not stateful (see
+       [Config.stateful_trait_patterns]) whose methods are stateful, for
+       instance [FnOnce] for a closure whose body is stateful, cannot be an
+       instance of the trait. The calls through it were expanded (see
+       [PureMicroPassesGeneral.to_state_monad_one]): we leave it out, and Lean
+       reports any use left. *)
+    match TraitImplId.Map.find_opt trait_impl_id ctx.crate.trait_impls with
+    | Some impl ->
+        Types.TraitMethodId.Map.exists
+          (fun _ (m : Types.fun_decl_ref Types.binder) ->
+            match FunDeclId.Map.find_opt m.binder_value.id ctx.trans_funs with
+            | Some t -> t.f.signature.fwd_info.effect_info.stateful
+            | None -> false)
+          impl.methods
+        && not
+             (match
+                TraitDeclId.Map.find_opt impl.impl_trait.id
+                  ctx.crate.trait_decls
+              with
+             | Some d ->
+                 List.exists
+                   (fun p ->
+                     ExtractName.match_name ctx.crate
+                       (Charon.NameMatcher.parse_pattern p)
+                       d.item_meta.name)
+                   !Config.stateful_trait_patterns
+             | None -> false)
+    | None -> false
+  then ()
+  else if not (trait_impl_is_builtin ctx trait_impl_id) then (
     Extract.extract_trait_impl ctx fmt ~is_rec trait_impl;
     EmitJson.record_trait_impl_if_enabled ctx trait_impl)
 

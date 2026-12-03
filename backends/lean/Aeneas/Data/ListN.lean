@@ -54,6 +54,25 @@ deriving BEq, ReflBEq, LawfulBEq, DecidableEq
   | .nil => .nil
   | .cons a l' => .cons a (ListN.fromList l')
 
+/-- `fromList` with the length computed once: `fromList` computes the length of every
+    suffix, the index stored in each `cons`, which makes it quadratic once compiled. -/
+@[expose] def ListN.fromListN {a} : (l : List a) → (n : Nat) → l.length = n → ListN a n
+  | .nil, 0, _ => .nil
+  | .cons x l', n + 1, h => .cons x (ListN.fromListN l' n (by simp at h; omega))
+  | .nil, _ + 1, h => absurd h (by simp)
+  | .cons _ _, 0, h => absurd h (by simp)
+
+@[expose] def ListN.fromListImpl {a} (l : List a) : ListN a l.length :=
+  ListN.fromListN l l.length rfl
+
+theorem ListN.fromListN_eq {a} (l : List a) : ListN.fromListN l l.length rfl = ListN.fromList l := by
+  induction l with
+  | nil => rfl
+  | cons x l' ih => simp only [ListN.fromListN, ListN.fromList, List.length_cons]; rw [ih]
+
+@[csimp] theorem ListN.fromList_eq_impl : @ListN.fromList = @ListN.fromListImpl := by
+  funext a l; exact (ListN.fromListN_eq l).symm
+
 theorem ListN.from_to_inverse {α} {l : List α}: (ListN.fromList l).toList = l := by
   induction l <;> grind [toList, fromList]
 

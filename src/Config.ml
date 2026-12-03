@@ -216,6 +216,109 @@ let always_deconstruct_adts_with_matches = ref false
 (** Controls whether we use fuel to control termination. *)
 let use_fuel = ref false
 
+(** Name patterns of the opaque functions which read or update a state, for
+    instance a context with interior mutability. Such a function, and every
+    function which calls it directly or not, is translated in the state-error
+    monad [StResult] instead of [Result]. The backend libraries define the state
+    and [StResult]. *)
+let stateful_patterns : string list ref = ref []
+
+(** Name patterns of the traits whose methods read or update the state (see
+    {!stateful_patterns}): every method of such a trait, in every
+    implementation, and every call through the trait, is translated in
+    [StResult]. For instance the account accessors of [solana_account], which
+    the views into the accounts of a transaction implement. Only traits the
+    backend library does not define can be stateful. *)
+let stateful_trait_patterns : string list ref = ref []
+
+(** Name patterns of opaque functions which take a mutable reference to a state
+    handle but do not update the state, for instance the [DerefMut] of a
+    borrowed account, which only gives a view of the same account. Without this
+    declaration, giving a mutable reference to a handle to an opaque function
+    which is not stateful is refused (see [PrePasses.state_handle_refs_to_shared]). *)
+let pure_on_handles_patterns : string list ref = ref []
+
+(** Name patterns of the opaque types which are handles into the state used by
+    the stateful functions (see {!stateful_patterns}), for instance a borrowed
+    account. Updates go through the state, so these types are translated as if
+    they contained no mutable borrows: no backward function gives them back. *)
+let stateful_type_patterns : string list ref = ref []
+
+(** Name patterns of the structures to translate with only the fields the
+    translated code reads, for instance a context given to the code under
+    translation, most of whose fields it never sees (and whose types may not be
+    translatable). The translation is refused if the code builds such a
+    structure. *)
+let pruned_struct_patterns : string list ref = ref []
+
+(** Translate the shared references [&T] (to sized types) as values [T].
+
+    Without interior mutability, the value behind a shared reference cannot
+    change while the reference lives, so reading through it at any point is
+    reading a copy taken when it was created. Interior mutability is what the
+    state models (see {!stateful_type_patterns}): the translation checks that
+    no other interior mutability is reachable behind an erased reference. This
+    removes most of the nested borrows Aeneas does not support. *)
+let shared_refs_as_values = ref false
+
+(** Name patterns of opaque types that hold only shared references, such as the
+    iterators over a collection (witness fork). With {!shared_refs_as_values},
+    their region parameters are dropped like those of the structures whose
+    fields use them only behind shared references. *)
+let value_type_patterns : string list ref = ref []
+
+(** Translate every [dyn Trait] type as the unit type (witness fork). Sound when
+    no method is called through a vtable: the values of such a type are then only
+    moved and dropped, and the translation fails on any call through a vtable,
+    which has no translation. *)
+let erase_dyn_types = ref false
+
+(** Capture by value what a closure captures by mutable reference, when the
+    captured variable is dead once the closure is built (witness fork). *)
+let mut_captures_by_value = ref false
+
+(** Name patterns of opaque generic functions to specialize: each call with
+    concrete type arguments becomes a call to an opaque function of its own,
+    named after the types, which a model can define for these types (a generic
+    model cannot inspect its type argument). For instance
+    [solana_bincode::limited_deserialize::<SystemInstruction>]. *)
+let specialized_patterns : string list ref = ref []
+
+(** Name patterns of opaque generic functions to specialize only at the calls
+    whose type arguments hold a mutable borrow (witness fork), for instance
+    [Option::map] applied to a closure that captures [&mut x]: the generic model
+    cannot give back what the closure changed, a model of the specialization can
+    (it calls the closure itself). A targeted form of Charon's
+    [--monomorphize-mut]. *)
+let specialized_mut_patterns : string list ref = ref []
+
+(** Name patterns of generic functions with a body to specialize at each call
+    with concrete types and trait implementations (witness fork): the body is
+    copied with the types substituted. For instance a function generic in the
+    hasher of a [HashSet] it is given, when a closure it builds (generic in the
+    hasher too) is given to a function specialized with {!specialized_mut_patterns}. *)
+let monomorphized_patterns : string list ref = ref []
+
+(** Like {!monomorphized_patterns}, only at the calls whose type arguments hold
+    a mutable borrow (see {!specialized_mut_patterns}): for the functions of the
+    standard library whose bodies Charon translates ([--include]), such as
+    [Option::map] given a closure that captures [&mut x]. *)
+let monomorphized_mut_patterns : string list ref = ref []
+
+(** Name patterns of the items to leave out of the translation, together with
+    the items under them (methods, closures, nested functions), for instance the
+    glue a macro generates around the code we verify. *)
+let excluded_patterns : string list ref = ref []
+
+(** Name patterns of items to translate even though they are under an excluded
+    item (see {!excluded_patterns}). *)
+let kept_patterns : string list ref = ref []
+
+(** Name patterns of the items the translation starts from (witness fork). When
+    there are some, only what they reach is translated; otherwise every item of
+    the crate is a root. *)
+let root_patterns : string list ref = ref []
+
 (** Controls whether we split the generated definitions between different files
     for the types, clauses and functions, or if we group them in one file. *)
 let split_files = ref false

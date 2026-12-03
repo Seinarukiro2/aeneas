@@ -499,6 +499,10 @@ let apply_passes_to_pure_fun_translations (crate : LlbcAst.crate)
     let t0 = if collect_detailed then Unix.gettimeofday () else 0.0 in
     refresh_fvar_id_generator ();
     let trans = if !Config.use_fuel then add_fuel ctx trans else trans in
+    let trans =
+      if !Config.stateful_patterns <> [] then to_state_monad ctx trans
+      else trans
+    in
     if collect_detailed then
       post_timings := ("add_fuel", Unix.gettimeofday () -. t0) :: !post_timings;
 

@@ -3244,6 +3244,303 @@ let add_fuel_one (ctx : ctx) (loops : fun_decl LoopId.Map.t) (def : fun_decl) :
   let body = Option.map (close_all_fun_body span) body in
   { def with body }
 
+(** Move a stateful function (see [Config.stateful_patterns]) to the state-error
+    monad [StResult].
+
+    The state is threaded by the backend's monad, not by this pass: a monadic
+    [let] on a [Result] inside a [StResult] block is lifted by the backend. What
+    changes here:
+    - the result type of the function becomes [StResult];
+    - calls to stateful functions return [StResult];
+    - an [ok] or [fail] returned by the function becomes that of [StResult];
+    - a call to a function which is not stateful, returned by the function, is
+      first bound and then returned with [ok]. *)
+let to_state_monad_one (ctx : ctx) (loops : fun_decl LoopId.Map.t)
+    (def : fun_decl) : fun_decl =
+  let span = def.item_meta.span in
+  let is_stateful (f : texpr) : bool =
+    match f.e with
+    | Qualif { id = FunOrOp (Fun (FromLlbc (FunId fid, lp_id))); _ } -> (
+        let def' =
+          match lp_id with
+          | None -> FunDeclId.Map.find_opt fid ctx.fun_decls
+          | Some (lp_id, _) -> LoopId.Map.find_opt lp_id loops
+        in
+        match def' with
+        | Some d -> d.signature.fwd_info.effect_info.stateful
+        | None -> false)
+    | Qualif { id = FunOrOp (Fun (FromLlbc (TraitMethod (trait_ref, _), _))); _ }
+      ->
+        (* A call through a stateful trait (see [Config.stateful_trait_patterns]) *)
+        let ctx_crate = ctx.trans_ctx.crate in
+        let pats = !Config.stateful_trait_patterns in
+        pats <> []
+        &&
+        (match
+           TraitDeclId.Map.find_opt trait_ref.trait_decl_ref.trait_decl_id
+             ctx_crate.trait_decls
+         with
+        | Some d ->
+            List.exists
+              (fun p ->
+                ExtractName.match_name ctx_crate (NameMatcher.parse_pattern p)
+                  d.item_meta.name)
+              pats
+        | None -> false)
+    | _ -> false
+  in
+  let to_st (ty : ty) : ty =
+    match ty with
+    | TAdt (TBuiltin TResult, generics) -> TAdt (TBuiltin TStResult, generics)
+    | _ -> ty
+  in
+  let retype_fun (f : texpr) : texpr =
+    let inputs, output = destruct_arrows f.ty in
+    { f with ty = mk_arrows inputs (to_st output) }
+  in
+  (* [Result::and_then] and [Result::map] given a closure whose body is
+     stateful: the closure cannot be an instance of [FnOnce], whose method is in
+     [Result], so the call is expanded into a match which calls the body of the
+     closure directly. *)
+  let expand_combinator (f : texpr) (args : texpr list) (ty : ty) : texpr option =
+    match (f.e, args) with
+    | ( Qualif
+          {
+            id = FunOrOp (Fun (FromLlbc (FunId fid, None)));
+            generics;
+          },
+        [ r; c ] ) -> (
+        let combinator =
+          match FunDeclId.Map.find_opt fid ctx.crate.fun_decls with
+          | Some d ->
+              let is pat =
+                ExtractName.match_name ctx.crate (NameMatcher.parse_pattern pat)
+                  d.item_meta.name
+              in
+              if is "core::result::{core::result::Result<@T, @E>}::and_then"
+              then Some `AndThen
+              else if is "core::result::{core::result::Result<@T, @E>}::map"
+              then Some `Map
+              else None
+          | None -> None
+        in
+        (* The body of the closure, if it is stateful *)
+        let body =
+          List.find_map
+            (fun (tr : trait_ref) ->
+              match tr.trait_id with
+              | TraitImpl (impl_id, impl_generics) -> (
+                  match TraitImplId.Map.find_opt impl_id ctx.crate.trait_impls with
+                  | Some impl -> (
+                      match TraitMethodId.Map.bindings impl.methods with
+                      | [ (_, m) ] -> (
+                          let call_once = m.binder_value.id in
+                          match FunDeclId.Map.find_opt call_once ctx.fun_decls with
+                          | Some d when d.signature.fwd_info.effect_info.stateful ->
+                              Some (call_once, impl_generics)
+                          | _ -> None)
+                      | _ -> None)
+                  | None -> None)
+              | _ -> None)
+            generics.trait_refs
+        in
+        match (combinator, body, r.ty) with
+        | Some comb, Some (call_once, impl_generics), TAdt (res_id, res_generics) -> (
+            match res_generics.types with
+            | [ t; err ] ->
+                (* [ty] is [Result (core::result::Result U E)] *)
+                let out_ty = dest_result_ty span ty in
+                let u =
+                  match out_ty with
+                  | TAdt (_, { types = [ u; _ ]; _ }) -> u
+                  | _ -> [%craise] span "Unexpected type"
+                in
+                let v = { id = ctx.fresh_fvar_id (); basename = Some "v"; ty = t } in
+                let ev = { id = ctx.fresh_fvar_id (); basename = Some "e"; ty = err } in
+                let st_ok (x : texpr) : texpr =
+                  let ok = mk_result_ok_texpr span x in
+                  let f, args = destruct_apps ok in
+                  match f.e with
+                  | Qualif ({ id = AdtCons { adt_id = TBuiltin TResult; variant_id }; _ } as q) ->
+                      let q =
+                        { q with id = AdtCons { adt_id = TBuiltin TStResult; variant_id } }
+                      in
+                      [%add_loc] mk_apps span { e = Qualif q; ty = (retype_fun f).ty } args
+                  | _ -> ok
+                in
+                let body_out =
+                  match comb with `AndThen -> out_ty | `Map -> u
+                in
+                let call =
+                  let q =
+                    {
+                      e =
+                        Qualif
+                          {
+                            id = FunOrOp (Fun (FromLlbc (FunId call_once, None)));
+                            generics = impl_generics;
+                          };
+                      ty = mk_arrows [ c.ty; t ] (to_st (mk_result_ty body_out));
+                    }
+                  in
+                  [%add_loc] mk_apps span q [ c; mk_texpr_from_fvar v ]
+                in
+                let ok_branch =
+                  match comb with
+                  | `AndThen -> call
+                  | `Map ->
+                      let uv = { id = ctx.fresh_fvar_id (); basename = None; ty = u } in
+                      mk_opened_let true (mk_tpat_from_fvar None uv) call
+                        (st_ok
+                           (mk_adt_texpr span out_ty (Some (VariantId.of_int 0))
+                              [ mk_texpr_from_fvar uv ]))
+                in
+                let err_branch =
+                  st_ok
+                    (mk_adt_texpr span out_ty (Some (VariantId.of_int 1))
+                       [ mk_texpr_from_fvar ev ])
+                in
+                let res_ty = TAdt (res_id, res_generics) in
+                let branches =
+                  [
+                    {
+                      pat = mk_adt_pat res_ty (Some (VariantId.of_int 0)) [ mk_tpat_from_fvar None v ];
+                      branch = ok_branch;
+                    };
+                    {
+                      pat = mk_adt_pat res_ty (Some (VariantId.of_int 1)) [ mk_tpat_from_fvar None ev ];
+                      branch = err_branch;
+                    };
+                  ]
+                in
+                Some { e = Switch (r, Match branches); ty = ok_branch.ty }
+            | _ -> None)
+        | _ -> None)
+    | _ -> None
+  in
+  (* Every call to a stateful function, wherever it is, returns [StResult] *)
+  let rec calls (e : texpr) : texpr =
+    match e.e with
+    | App _ | Qualif _ -> (
+        let f, args = destruct_apps e in
+        let args = List.map calls args in
+        match expand_combinator f args e.ty with
+        | Some e -> e
+        | None ->
+            let f = if is_stateful f then retype_fun f else f in
+            (* A loop whose body became stateful returns [StResult] *)
+            let f =
+              match (f.e, args) with
+              | Qualif { id = LoopOp; _ }, body :: _ -> (
+                  let _, out = destruct_arrows body.ty in
+                  match out with
+                  | TAdt (TBuiltin TStResult, _) -> retype_fun f
+                  | _ -> f)
+              | _ -> f
+            in
+            [%add_loc] mk_apps span f args)
+    | Lambda (pat, body) ->
+        let body = calls body in
+        { e = Lambda (pat, body); ty = mk_arrow pat.ty body.ty }
+    | Let (monadic, lv, re, next) ->
+        mk_opened_let monadic lv (calls re) (calls next)
+    | Switch (scrut, If (e1, e2)) ->
+        let e1 = calls e1 in
+        let e2 = calls e2 in
+        { e = Switch (calls scrut, If (e1, e2)); ty = e1.ty }
+    | Switch (scrut, Match branches) ->
+        let branches =
+          List.map
+            (fun (b : match_branch) -> { b with branch = calls b.branch })
+            branches
+        in
+        {
+          e = Switch (calls scrut, Match branches);
+          ty = (List.hd branches).branch.ty;
+        }
+    | Meta (m, e') -> mk_emeta m (calls e')
+    | FVar _ | BVar _ | CVar _ | Const _ | StructUpdate _ | Loop _ | EError _ ->
+        e
+  in
+  (* The value returned by the function *)
+  let rec returned (e : texpr) : texpr =
+    match e.e with
+    | Let (monadic, lv, re, next) -> mk_opened_let monadic lv re (returned next)
+    | Switch (scrut, If (e1, e2)) ->
+        let e1 = returned e1 in
+        let e2 = returned e2 in
+        { e = Switch (scrut, If (e1, e2)); ty = e1.ty }
+    | Switch (scrut, Match branches) ->
+        let branches =
+          List.map
+            (fun (b : match_branch) -> { b with branch = returned b.branch })
+            branches
+        in
+        { e = Switch (scrut, Match branches); ty = (List.hd branches).branch.ty }
+    | Meta (m, e') -> mk_emeta m (returned e')
+    | App _ | Qualif _ -> (
+        let f, args = destruct_apps e in
+        match f.e with
+        | Qualif
+            ({ id = AdtCons { adt_id = TBuiltin TResult; variant_id }; _ } as
+             q) ->
+            let q =
+              { q with id = AdtCons { adt_id = TBuiltin TStResult; variant_id } }
+            in
+            [%add_loc] mk_apps span { e = Qualif q; ty = (retype_fun f).ty } args
+        | _ -> (
+            match e.ty with
+            | TAdt (TBuiltin TResult, _) ->
+                (* A call which is not stateful: bind its result, return it *)
+                let v =
+                  {
+                    id = ctx.fresh_fvar_id ();
+                    basename = None;
+                    ty = dest_result_ty span e.ty;
+                  }
+                in
+                let ok =
+                  let ret = mk_result_ok_texpr span (mk_texpr_from_fvar v) in
+                  returned ret
+                in
+                mk_opened_let true (mk_tpat_from_fvar None v) e ok
+            | _ -> e))
+    | FVar _ | BVar _ | CVar _ | Const _ | Lambda _ | StructUpdate _ | Loop _
+    | EError _ -> e
+  in
+  let effekt = def.signature.fwd_info.effect_info in
+  let body =
+    Option.map (fun b -> snd (open_all_fun_body ctx span b)) def.body
+  in
+  let body =
+    Option.map
+      (fun (b : fun_body) ->
+        let body = calls b.body in
+        let body = if effekt.stateful then returned body else body in
+        { b with body })
+      body
+  in
+  let signature =
+    if effekt.stateful then
+      { def.signature with output = to_st def.signature.output }
+    else def.signature
+  in
+  let body = Option.map (close_all_fun_body span) body in
+  { def with signature; body }
+
+let to_state_monad (ctx : ctx) (trans : pure_fun_translation) :
+    pure_fun_translation =
+  let loops_map =
+    LoopId.Map.of_list
+      (List.map
+         (fun (f : fun_decl) -> (fst (Option.get f.loop_id), f))
+         trans.loops)
+  in
+  let f = to_state_monad_one ctx loops_map trans.f in
+  let loops = List.map (to_state_monad_one ctx loops_map) trans.loops in
+  let bodies = List.map (to_state_monad_one ctx loops_map) trans.bodies in
+  { f; loops; bodies }
+
 let add_fuel (ctx : ctx) (trans : pure_fun_translation) : pure_fun_translation =
   let loops_map =
     LoopId.Map.of_list

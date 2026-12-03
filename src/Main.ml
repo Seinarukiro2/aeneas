@@ -121,6 +121,80 @@ let () =
       ( "-use-fuel",
         Arg.Set use_fuel,
         " Use a fuel parameter to control divergence" );
+      ( "-stateful",
+        Arg.String (fun p -> stateful_patterns := !stateful_patterns @ [ p ]),
+        " Mark the opaque functions matching this name pattern as stateful; \
+         may be repeated" );
+      ( "-stateful-trait",
+        Arg.String
+          (fun p -> stateful_trait_patterns := !stateful_trait_patterns @ [ p ]),
+        " Mark the traits matching this name pattern as stateful: all their \
+         methods read or update the state; may be repeated" );
+      ( "-pure-on-handles",
+        Arg.String
+          (fun p -> pure_on_handles_patterns := !pure_on_handles_patterns @ [ p ]),
+        " Declare that the opaque functions matching this name pattern do not \
+         update the state, though they take mutable references to state \
+         handles; may be repeated" );
+      ( "-stateful-type",
+        Arg.String
+          (fun p -> stateful_type_patterns := !stateful_type_patterns @ [ p ]),
+        " Mark the opaque types matching this name pattern as handles into the \
+         state, without mutable borrows; may be repeated" );
+      ( "-prune-fields",
+        Arg.String
+          (fun p -> pruned_struct_patterns := !pruned_struct_patterns @ [ p ]),
+        " Translate the structures matching this name pattern with only the \
+         fields the code reads; may be repeated" );
+      ( "-mut-captures-by-value",
+        Arg.Set mut_captures_by_value,
+        " Move into a closure the variables it captures by mutable reference \
+         when they are dead once the closure is built" );
+      ( "-erase-dyn",
+        Arg.Set erase_dyn_types,
+        " Translate trait objects ([dyn Trait]) as the unit type; no call may \
+         go through a vtable" );
+      ( "-value-type",
+        Arg.String (fun p -> value_type_patterns := !value_type_patterns @ [ p ]),
+        " With -shared-refs-as-values, drop the region parameters of the \
+         opaque types matching this name pattern, which must hold only shared \
+         references; may be repeated" );
+      ( "-shared-refs-as-values",
+        Arg.Set shared_refs_as_values,
+        " Translate shared references to sized types as values" );
+      ( "-specialize",
+        Arg.String (fun p -> specialized_patterns := !specialized_patterns @ [ p ]),
+        " Specialize the calls with concrete types to the opaque generic \
+         functions matching this name pattern; may be repeated" );
+      ( "-monomorphize-mut",
+        Arg.String
+          (fun p -> monomorphized_mut_patterns := !monomorphized_mut_patterns @ [ p ]),
+        " Like -monomorphize, but only at the calls whose type arguments hold \
+         a mutable borrow; may be repeated" );
+      ( "-monomorphize",
+        Arg.String
+          (fun p -> monomorphized_patterns := !monomorphized_patterns @ [ p ]),
+        " Specialize the generic functions with a body matching this name \
+         pattern at their calls with concrete types (the body is copied); may \
+         be repeated" );
+      ( "-specialize-mut",
+        Arg.String
+          (fun p -> specialized_mut_patterns := !specialized_mut_patterns @ [ p ]),
+        " Like -specialize, but only at the calls whose type arguments hold a \
+         mutable borrow (method calls through a trait implementation \
+         included); may be repeated" );
+      ( "-exclude",
+        Arg.String (fun p -> excluded_patterns := !excluded_patterns @ [ p ]),
+        " Leave out of the translation the items matching this name pattern \
+         and the items under them; may be repeated" );
+      ( "-root",
+        Arg.String (fun p -> root_patterns := !root_patterns @ [ p ]),
+        " Translate only what the items matching this name pattern reach; may \
+         be repeated" );
+      ( "-keep",
+        Arg.String (fun p -> kept_patterns := !kept_patterns @ [ p ]),
+        " Translate the items matching this name pattern even if they are \
+         under an excluded item; may be repeated" );
       ( "-no-template-clauses",
         Arg.Clear extract_template_decreases_clauses,
         " Do not generate templates for the required decreases \

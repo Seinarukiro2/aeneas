@@ -7,6 +7,49 @@ open Types
 open Values
 open LlbcAst
 
+(** Whether a shared reference to this type is translated as a value (see
+    [Config.shared_refs_as_values]): not for unsized or possibly unsized types,
+    nor for arrays, which are coerced to slices. A type variable or an
+    associated type may stand for an unsized type: its references are erased
+    once it is instantiated, by the substitution functions below. *)
+let shared_ref_pointee_is_erasable (ty : ty) : bool =
+  match ty with
+  | TSlice _ | TArray _ | TDynTrait _ | TVar _ | TTraitType _ -> false
+  | TAdt { builtin = Some TStr; _ } -> false
+  | _ -> true
+
+let erase_shared_refs_visitor =
+  object
+    inherit [_] map_ty as super
+
+    method! visit_ty env ty =
+      let ty = super#visit_ty env ty in
+      match ty with
+      | TRef (_, TRef (_, inner, RMut), RShared)
+        when shared_ref_pointee_is_erasable inner ->
+          inner
+      | TRef (_, inner, RShared) when shared_ref_pointee_is_erasable inner ->
+          inner
+      | _ -> ty
+  end
+
+(** Translate the shared references of a type as values, if the option is on *)
+let erase_shared_refs (ty : ty) : ty =
+  if !Config.shared_refs_as_values then erase_shared_refs_visitor#visit_ty () ty
+  else ty
+
+(** Shadows {!Charon.Substitute.ty_substitute}: instantiating a type variable may
+    make a shared reference translatable as a value. *)
+let ty_substitute (subst : subst) (ty : ty) : ty =
+  erase_shared_refs (Charon.Substitute.ty_substitute subst ty)
+
+(** Shadows {!Charon.Substitute.type_decl_get_instantiated_field_types} *)
+let type_decl_get_instantiated_field_types (def : type_decl)
+    (opt_variant_id : VariantId.id option) (generics : generic_args) : ty list =
+  List.map erase_shared_refs
+    (Charon.Substitute.type_decl_get_instantiated_field_types def opt_variant_id
+       generics)
+
 (** Visitor to erase the static region *)
 let erase_static_visitor =
   object
@@ -32,7 +75,8 @@ let generic_args_erase_regions (generics : generic_args) : generic_args =
     the static region) *)
 let erase_regions_substitute_types (subst : subst) (ty : ty) : ty =
   erase_static_visitor#visit_ty ()
-    (Charon.Substitute.erase_regions_substitute_types subst ty)
+    (erase_shared_refs
+       (Charon.Substitute.erase_regions_substitute_types subst ty))
 
 (** Shadows {!Charon.Substitute.type_decl_get_instantiated_field_etypes} (we
     also erase the static region) *)
@@ -235,8 +279,10 @@ let type_decl_get_instantiated_variants_fields_types (span : Meta.span)
     (def : type_decl) (generics : generic_args) :
     (VariantId.id option * ty list) list =
   let subst () =
-    Charon.Substitute.type_decl_get_instantiated_variants_fields_types def
-      generics
+    List.map
+      (fun (v, tys) -> (v, List.map erase_shared_refs tys))
+      (Charon.Substitute.type_decl_get_instantiated_variants_fields_types def
+         generics)
   in
   if !Config.fail_hard then subst ()
   else try subst () with Failure _ -> [%craise] span "Unexpected error"

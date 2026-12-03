@@ -727,6 +727,7 @@ and compute_raw_fun_effect_info (span : Meta.span option)
       {
         (* Note that backward functions can't fail *)
         can_fail = info.can_fail && gid = None;
+        stateful = info.stateful && gid = None;
         can_diverge = info.can_diverge;
         is_rec = info.is_rec && gid = None;
       }
@@ -1002,8 +1003,11 @@ and translate_fun_sigs (span : span option) (decls_ctx : C.decls_ctx)
 
   let inst_sg : LlbcAst.inst_fun_sig =
     let ({ T.inputs; output; _ } : T.fun_sig) = sg.item_binder_value in
-    [%sanity_check_opt_span] span
-      (sg.item_binder_params.trait_type_constraints = []);
+    (* Witness fork: the trait type constraints (e.g. [Self::Item = &'a T] in
+       [Iterator::cloned]) are kept in the predicates of the translated
+       signature (see [translate_generic_params] below); the instantiated
+       signature only serves to compute the backward functions, which they do
+       not affect. *)
 
     let _, fresh_abs_id = V.AbsId.fresh_stateful_generator () in
     let region_gr_id_abs_id_list =
@@ -1101,6 +1105,15 @@ and translate_trait_method_sig (decls_ctx : C.decls_ctx)
   let subst = make_subst_from_generics flat_sig.generics generics in
   let inputs = List.map (ty_substitute subst) flat_sig.inputs in
   let output = ty_substitute subst flat_sig.output in
+  (* The methods of a stateful trait return [StResult] (the functions do too,
+     but only after the micro-pass [to_state_monad]) *)
+  let output =
+    match output with
+    | TAdt (TBuiltin TResult, generics)
+      when flat_sig.fwd_info.effect_info.stateful ->
+        TAdt (TBuiltin TStResult, generics)
+    | _ -> output
+  in
 
   let explicit_info = compute_explicit_info method_generics inputs in
   let known_from_trait_refs =
